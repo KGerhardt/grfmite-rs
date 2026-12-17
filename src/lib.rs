@@ -25,13 +25,16 @@ pub struct Param {
     pub legacy_fasta: bool, // --legacy-fasta: emit the old candidate.fasta (header + full
                             // subsequence) for drop-in GRF compat. default false = stream the
                             // compact line format (#seqid header + "start end arm tsd_len" lines)
+    pub block: usize,     // --block: end positions per task, each task stealable on its own.
+                          // 0 (default) = 16384 positions, grouped however rayon chooses
+    pub block_log: bool,  // --block_log: record tasks that take >= 0.5 s (see take_block_log)
 }
 impl Default for Param {
     fn default() -> Self {
         Param { seed: 10, seed_mismatch: 1, min_stem: 0, max_stem: i32::MAX, percent: 10,
                 min_space: -1, max_space: -1, min_tsd: 2, max_tsd: 10,
                 max_mismatch: i32::MAX, min_spacer_len: 0, max_spacer_len: i32::MAX,
-                emit_cigar: false, threads: 1, legacy_fasta: false }
+                emit_cigar: false, threads: 1, legacy_fasta: false, block: 0, block_log: false }
     }
 }
 
@@ -358,6 +361,15 @@ fn join_detect(gcode: &[u32], offsets: &[u32], starts_by_code: &[u32],
     }
 }
 
+// Slow tasks seen by --block_log: (seconds, seqid, first end, last end + 1, candidates), 0-based.
+pub type BlockTime = (f64, String, usize, usize, usize);
+static BLOCK_LOG: std::sync::Mutex<Vec<BlockTime>> = std::sync::Mutex::new(Vec::new());
+pub fn take_block_log() -> Vec<BlockTime> {
+    let mut v = std::mem::take(&mut *BLOCK_LOG.lock().unwrap());
+    v.sort_by(|a, b| b.0.total_cmp(&a.0));
+    v
+}
+
 // Process one input fasta end-to-end and write its candidate.fasta to out_path.
 // In --batch mode this is the unit fed to the outer rayon pool; join_detect's inner
 // chunk-parallelism nests in the same pool, so idle workers steal a dense file's chunks
@@ -465,15 +477,25 @@ pub fn run_file(in_path: &str, out_path: &str, p: &Param) {
         // old join_detect split), flushing each range's passers instead of collecting them.
         let min_off2 = (p.min_space + 2 * p.seed - 1) as usize;
         let total = n.saturating_sub(min_off2);
-        const CHUNK: usize = 16384;
-        if p.threads <= 1 || total <= CHUNK {
-            emit(detect_range(min_off2, n, &gcode, &offsets, &starts_by_code, seq, &enc, p, &a2c, alpha));
+        let chunk = if p.block == 0 { 16384 } else { p.block };
+        let run = |lo: usize, hi: usize| {
+            let t = std::time::Instant::now();
+            let mites = detect_range(lo, hi, &gcode, &offsets, &starts_by_code, seq, &enc, p, &a2c, alpha);
+            let secs = t.elapsed().as_secs_f64();
+            if p.block_log && secs >= 0.5 {
+                BLOCK_LOG.lock().unwrap().push((secs, chroms[ci].clone(), lo, hi, mites.len()));
+            }
+            emit(mites);
+        };
+        if p.threads <= 1 || total <= chunk {
+            run(min_off2, n);
         } else {
-            let nchunks = total.div_ceil(CHUNK);
-            (0..nchunks).into_par_iter().for_each(|cidx| {
-                let lo = min_off2 + cidx * CHUNK;
-                let hi = (lo + CHUNK).min(n);
-                emit(detect_range(lo, hi, &gcode, &offsets, &starts_by_code, seq, &enc, p, &a2c, alpha));
+            let nchunks = total.div_ceil(chunk);
+            // Without a max_len rayon runs several neighboring tasks as one unit that can't be stolen from.
+            let max_len = if p.block == 0 { usize::MAX } else { 1 };
+            (0..nchunks).into_par_iter().with_max_len(max_len).for_each(|cidx| {
+                let lo = min_off2 + cidx * chunk;
+                run(lo, (lo + chunk).min(n));
             });
         }
     }
@@ -491,7 +513,8 @@ pub fn set_threads(threads: usize) {
 // on HPC shared filesystems with file-count quotas. Returns elapsed seconds.
 pub fn run_batch(paths: &[String], outdir: &str, p: &Param) -> f64 {
     let t0 = std::time::Instant::now();
-    paths.par_iter().for_each(|ip| {
+    let max_len = if p.block == 0 { usize::MAX } else { 1 }; // as in run_file
+    paths.par_iter().with_max_len(max_len).for_each(|ip| {
         let base = std::path::Path::new(ip).file_stem()
             .map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "out".into());
         let out_path = if p.legacy_fasta {
@@ -590,7 +613,7 @@ mod python {
         let p = Param { seed: 10, seed_mismatch: 1, min_stem: 10, max_stem: i32::MAX, percent: 20,
                         min_space: 10, max_space: max_tir_len, min_tsd: 2, max_tsd: 10,
                         max_mismatch: i32::MAX, min_spacer_len: 10, max_spacer_len: max_tir_len,
-                        emit_cigar: false, threads, legacy_fasta: false };
+                        emit_cigar: false, threads, legacy_fasta: false, block: 0, block_log: false };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         let recs = py.allow_threads(|| {
