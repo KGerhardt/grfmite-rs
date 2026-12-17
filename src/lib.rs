@@ -25,8 +25,7 @@ pub struct Param {
     pub legacy_fasta: bool, // --legacy-fasta: emit the old candidate.fasta (header + full
                             // subsequence) for drop-in GRF compat. default false = stream the
                             // compact line format (#seqid header + "start end arm tsd_len" lines)
-    pub block: usize,     // --block: end positions per task, each task stealable on its own.
-                          // 0 (default) = 16384 positions, grouped however rayon chooses
+    pub block: usize,     // --block: start positions per task, each task stealable on its own
     pub block_log: bool,  // --block_log: record tasks that take >= 0.5 s (see take_block_log)
 }
 impl Default for Param {
@@ -34,7 +33,7 @@ impl Default for Param {
         Param { seed: 10, seed_mismatch: 1, min_stem: 0, max_stem: i32::MAX, percent: 10,
                 min_space: -1, max_space: -1, min_tsd: 2, max_tsd: 10,
                 max_mismatch: i32::MAX, min_spacer_len: 0, max_spacer_len: i32::MAX,
-                emit_cigar: false, threads: 1, legacy_fasta: false, block: 0, block_log: false }
+                emit_cigar: false, threads: 1, legacy_fasta: false, block: 256, block_log: false }
     }
 }
 
@@ -90,55 +89,69 @@ fn low_complex_regex(s: &[u8]) -> bool {
 
 const SNONE: u32 = u32::MAX; // suffix-automaton "no transition" sentinel
 
-// LZ76 complexity via a suffix automaton (O(n)), same result as the stock O(n^2) find().
-// Build the SAM of seq tracking firstpos (first-occurrence END pos) per state; a factor
-// extends while seq[send..=i] occurs earlier (firstpos < i) and commits otherwise.
-// Transitions are a flat [state*alpha + code] table (a2c maps a byte to a dense code over
-// the genome's actual alphabet) instead of per-state HashMaps, and the SAM buffers are
-// reused across candidates via thread-local scratch — same SAM, no per-candidate alloc/hash.
-fn seq_complexity(seq: &[u8], a2c: &[u8; 256], alpha: usize) -> f64 {
-    let n = seq.len();
-    let denom = n as f64 / ((n as f64).ln() / 4f64.ln());
-    let c_thresh = (0.675 * denom).ceil() as u32;
-    thread_local! {
-        // (len, link, firstpos, trans)
-        static SAM: std::cell::RefCell<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<u32>)> =
-            std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
-    }
+// LZ76 complexity for every candidate that shares a start, in one pass.
+// The factor count of a prefix doesn't depend on what follows, so the count of seq[..len] is the running count
+// when the scan reaches len. Same values as stock GRF's per-candidate count. The suffix automaton is built as the
+// scan goes: before base i is added it holds exactly the substrings that end before i, so a factor extends while
+// its transition exists.
+#[derive(Default)]
+struct Sam { len: Vec<i32>, link: Vec<i32>, trans: Vec<u32> }
+
+const MIN_COMPLEXITY: f64 = 0.675;
+
+// lens: candidate lengths, ascending. Calls pass(index) for each candidate whose complexity reaches the minimum.
+fn complexity_pass(seq: &[u8], lens: &[usize], a2c: &[u8; 256], alpha: usize, mut pass: impl FnMut(usize)) {
+    thread_local! { static SAM: std::cell::RefCell<Sam> = std::cell::RefCell::new(Sam::default()); }
+    let Some(&max_len) = lens.last() else { return };
+    let denom = |n: usize| n as f64 / ((n as f64).ln() / 4f64.ln());
+    let thresh = |n: usize| (MIN_COMPLEXITY * denom(n)).ceil() as u32;
+    // the count stops at the threshold, as in the one-candidate version, so rounding can't change a decision
+    let ok = |c: u32, n: usize| c.min(thresh(n)) as f64 / denom(n) >= MIN_COMPLEXITY;
+    let enough = thresh(max_len);
     SAM.with(|cell| {
-        let mut b = cell.borrow_mut();
-        let (len, link, firstpos, trans) = &mut *b;
-        len.clear(); link.clear(); firstpos.clear(); trans.clear();
+        let Sam { len, link, trans } = &mut *cell.borrow_mut();
+        len.clear(); link.clear(); trans.clear();
         // state 0 = init. Invariant: after creating state s, trans.len() == (s+1)*alpha.
-        len.push(0); link.push(-1); firstpos.push(-1);
+        len.push(0); link.push(-1);
         trans.resize(alpha, SNONE);
-        let mut last = 0usize;
-        for (pos, &ch) in seq.iter().enumerate() {
-            let c = a2c[ch as usize] as usize;
+        let (mut last, mut state, mut flen) = (0usize, 0usize, 0i32); // state, length of the current factor
+        let (mut c, mut next) = (1u32, 0usize);
+        for (i, &ch) in seq[..max_len].iter().enumerate() {
+            let a = a2c[ch as usize] as usize;
+            if i > 0 {
+                let t = trans[state * alpha + a];
+                if t != SNONE { state = t as usize; flen += 1; } else { c += 1; state = 0; flen = 0; }
+            }
+            while next < lens.len() && lens[next] == i + 1 {
+                if ok(c, lens[next]) { pass(next); }
+                next += 1;
+            }
+            if next == lens.len() { return; }
+            if c >= enough { // the threshold grows with length: every longer candidate passes too
+                for k in next..lens.len() { if ok(c, lens[k]) { pass(k); } }
+                return;
+            }
+            // add base i
             let cur = len.len();
             len.push(len[last] + 1);
-            link.push(-1);
-            firstpos.push(pos as i32);
+            link.push(0);
             trans.resize((cur + 1) * alpha, SNONE);
             let mut p = last as i32;
-            while p != -1 && trans[p as usize * alpha + c] == SNONE {
-                trans[p as usize * alpha + c] = cur as u32;
+            while p != -1 && trans[p as usize * alpha + a] == SNONE {
+                trans[p as usize * alpha + a] = cur as u32;
                 p = link[p as usize];
             }
-            if p == -1 {
-                link[cur] = 0;
-            } else {
-                let q = trans[p as usize * alpha + c] as usize;
+            if p != -1 {
+                let q = trans[p as usize * alpha + a] as usize;
                 if len[p as usize] + 1 == len[q] {
                     link[cur] = q as i32;
                 } else {
                     let clone = len.len();
                     len.push(len[p as usize] + 1);
                     link.push(link[q]);
-                    firstpos.push(firstpos[q]); // clone keeps q's first occurrence
                     trans.extend_from_within(q * alpha..q * alpha + alpha); // copy q's edges
-                    while p != -1 && trans[p as usize * alpha + c] == q as u32 {
-                        trans[p as usize * alpha + c] = clone as u32;
+                    while p != -1 && trans[p as usize * alpha + a] == q as u32 {
+                        trans[p as usize * alpha + a] = clone as u32;
                         p = link[p as usize];
                     }
                     link[q] = clone as i32;
@@ -146,23 +159,9 @@ fn seq_complexity(seq: &[u8], a2c: &[u8; 256], alpha: usize) -> f64 {
                 }
             }
             last = cur;
+            // a split may have moved the current factor to the shorter half
+            while state != 0 && flen <= len[link[state] as usize] { state = link[state] as usize; }
         }
-        // ---- LZ76 factorization ----
-        let mut c: u32 = 1;
-        let mut state = 0usize; // init state
-        for i in 1..n {
-            let t = trans[state * alpha + a2c[seq[i] as usize] as usize];
-            let ext = if t != SNONE && (firstpos[t as usize] as usize) < i { Some(t as usize) } else { None };
-            match ext {
-                Some(nxt) => state = nxt,
-                None => {
-                    c += 1;
-                    if c >= c_thresh { return c as f64 / denom; }
-                    state = 0;
-                }
-            }
-        }
-        c as f64 / denom
     })
 }
 
@@ -255,113 +254,140 @@ fn stem_cigar(e: &[u8], p: &Param) -> Option<(u32, String)> {
 }
 
 // arm == both TR lengths (no-indel => len1 == len2 == arm == old get_stem_len(cigar,_)).
-fn filter_low_complex(seq: &[u8], arm: usize, a2c: &[u8; 256], alpha: usize) -> bool {
+// GC and simple-repeat filters on the two arms
+fn arms_ok(seq: &[u8], arm: usize) -> bool {
     let l = &seq[0..arm];
     let r = &seq[seq.len() - arm..];
     let gc1 = gc_content(l) as f64;
     let gc2 = gc_content(r) as f64;
     if gc1 < 0.2 || gc1 > 0.8 || gc2 < 0.2 || gc2 > 0.8 { return false; }
-    if low_complex_regex(l) || low_complex_regex(r) { return false; }
-    if seq_complexity(seq, a2c, alpha) < 0.675 { return false; }
-    true
+    !(low_complex_regex(l) || low_complex_regex(r))
 }
 
-// Seed match via a code-keyed join instead of scanning all O(n*spacer_range) pairs.
-// fcode[start] = forward window code; gcode[end] = RC-window code; a seed match (byte-
-// identical to is_pair k=0 + <=seed_mismatch inner) means fcode[start] equals gcode[end]
-// EXCEPT for <= seed_mismatch of the inner fields (field 0 must match exactly).
-//
-// For seed_mismatch==1 the set of fcode values matching a given gcode[end] is exactly:
-//   { gcode[end] } U { gcode[end] with one inner field (1..seed) set to a different base }
-// = 1 + 3*(seed-1) neighbor codes. We look each up in the CSR index (code -> ascending
-// start list) and keep starts in the spacer window [end-max_off2, end-min_off2].
-//
-// Iterating `end` ascending makes each spacer bucket fill in ascending `start` order
-// (start = end - off2 for that spacer), so output stays byte-identical to the old scan.
-//
-// Process one contiguous end-range [end_lo, end_hi) -> flat Vec<Mite> (end-ascending).
-// Pure read of the immutable index/codes, so ranges run independently (rayon).
-#[allow(clippy::too_many_arguments)]
-fn detect_range(end_lo: usize, end_hi: usize, gcode: &[u32], offsets: &[u32],
-                starts_by_code: &[u32], seq: &[u8], enc: &[u8], p: &Param,
-                a2c: &[u8; 256], alpha: usize) -> Vec<Mite> {
+// Everything the search reads for one sequence.
+struct Index<'a> {
+    seq: &'a [u8],
+    enc: Vec<u8>,         // per-base 2-bit code (ACGT->0..3) or 4 for non-ACGT
+    fcode: Vec<u32>,      // forward code of window [p, p+seed); INVALID if it has a non-ACGT
+    offsets: Vec<u32>,    // CSR index: code -> ascending ends whose window's reverse complement has that code
+    ends_by_code: Vec<u32>,
+    a2c: &'a [u8; 256],
+    alpha: usize,
+}
+
+impl<'a> Index<'a> {
+    fn new(seq: &'a [u8], p: &Param, a2c: &'a [u8; 256], alpha: usize) -> Self {
+        let (n, seed) = (seq.len(), p.seed as usize);
+        let enc: Vec<u8> = seq.iter().map(|&b| code(b).map(|c| c as u8).unwrap_or(4)).collect();
+        let window = |at: &dyn Fn(usize) -> u8, flip: u32| {
+            let mut val = 0u32;
+            for k in 0..seed { let c = at(k) as u32; if c > 3 { return INVALID; } val |= (c ^ flip) << (2 * k); }
+            val
+        };
+        let fcode: Vec<u32> = (0..=n - seed).map(|s| window(&|k| enc[s + k], 0)).collect();
+        let gcode: Vec<u32> = (0..n).map(|e| if e + 1 < seed { INVALID } else { window(&|k| enc[e - k], 0b11) }).collect();
+        let ncode = 1usize << (2 * seed);
+        let mut offsets = vec![0u32; ncode + 1];
+        for &c in &gcode { if c != INVALID { offsets[c as usize + 1] += 1; } }
+        for i in 0..ncode { offsets[i + 1] += offsets[i]; }
+        let mut ends_by_code = vec![0u32; offsets[ncode] as usize];
+        let mut cursor = offsets.clone();
+        for (end, &c) in gcode.iter().enumerate() {
+            if c != INVALID { let cc = c as usize; ends_by_code[cursor[cc] as usize] = end as u32; cursor[cc] += 1; }
+        }
+        Index { seq, enc, fcode, offsets, ends_by_code, a2c, alpha }
+    }
+}
+
+// With more candidates than this on one start, complexity is checked before the arms: one pass then rejects most of
+// them in a dense repeat. With fewer, the cheaper arm filters go first. The result is the same either way.
+const COMPLEXITY_FIRST: usize = 4;
+
+// Seed match via a code-keyed join instead of scanning all O(n*spacer_range) pairs. A start and an end match when
+// the start's forward code equals the end's RC code except for <= 1 of the inner fields (field 0 must match), so
+// each start looks up 1 + 3*(seed-1) codes and keeps the ends within the spacer range.
+// Searches the starts in [lo, hi). Ranges only read the index, so they run independently (rayon).
+fn detect_range(lo: usize, hi: usize, ix: &Index, p: &Param) -> Vec<Mite> {
     let seed = p.seed as usize;
     let min_off2 = (p.min_space + 2 * p.seed - 1) as usize; // end - start at min spacer
     let max_off2 = (p.max_space + 2 * p.seed - 1) as usize; // end - start at max spacer
     let mut out: Vec<Mite> = Vec::new();
     let mut codes: Vec<u32> = Vec::with_capacity(1 + 3 * (seed - 1));
-    for end in end_lo.max(min_off2)..end_hi {
-        let g = gcode[end];
-        if g == INVALID { continue; }
-        let hi = end - min_off2; // start <= hi  (i_sp >= min_space)
-        let lo = end.saturating_sub(max_off2); // start >= lo  (i_sp <= max_space)
-        // neighbor fcode values: g itself + each inner field flipped to its 3 alternatives
+    let mut cands: Vec<(usize, usize)> = Vec::new(); // (length, TSD length)
+    let mut arms: Vec<(u32, Option<String>)> = Vec::new();
+    let mut lens: Vec<usize> = Vec::new();
+    let mut kept: Vec<usize> = Vec::new();
+    for start in lo..hi.min(ix.fcode.len()) {
+        let f = ix.fcode[start];
+        if f == INVALID { continue; }
         codes.clear();
-        codes.push(g);
+        codes.push(f);
         for k in 1..seed {
             let sh = 2 * k;
-            let cur = (g >> sh) & 3;
-            let base = g & !(3u32 << sh);
+            let cur = (f >> sh) & 3;
+            let base = f & !(3u32 << sh);
             for v in 0..4u32 { if v != cur { codes.push(base | (v << sh)); } }
         }
+        cands.clear();
         for &c in &codes {
-            let bucket = &starts_by_code[offsets[c as usize] as usize..offsets[c as usize + 1] as usize];
-            let si = bucket.partition_point(|&x| (x as usize) < lo);
-            for &st in &bucket[si..] {
-                let start = st as usize;
-                if start > hi { break; }
-                let l = end - start + 1; // = i_sp + 2*seed
-                let cand = &seq[start..start + l];
-                let tsd_len = detect_tsd(seq, start, end, p.min_tsd, p.max_tsd);
-                if tsd_len == 0 { continue; }
-                let ecand = &enc[start..start + l]; // max_indel == 0
-                let stem = if p.emit_cigar {
-                    stem_cigar(ecand, p).map(|(a, c)| (a, Some(c)))
-                } else {
-                    stem_arm(ecand, p).map(|a| (a, None))
-                };
-                if let Some((arm, cigar)) = stem {
-                    if filter_low_complex(cand, arm as usize, a2c, alpha) {
-                        out.push(Mite { start, end, arm, tsd_len: tsd_len as u32, cigar });
-                    }
-                }
+            let bucket = &ix.ends_by_code[ix.offsets[c as usize] as usize..ix.offsets[c as usize + 1] as usize];
+            let si = bucket.partition_point(|&x| (x as usize) < start + min_off2);
+            for &e in &bucket[si..] {
+                let end = e as usize;
+                if end > start + max_off2 { break; }
+                let tsd_len = detect_tsd(ix.seq, start, end, p.min_tsd, p.max_tsd);
+                if tsd_len > 0 { cands.push((end - start + 1, tsd_len)); }
             }
+        }
+        if cands.is_empty() { continue; }
+        cands.sort_unstable();
+        let arm_of = |l: usize| -> Option<(u32, Option<String>)> {
+            let e = &ix.enc[start..start + l]; // max_indel == 0
+            let a = if p.emit_cigar { stem_cigar(e, p).map(|(a, c)| (a, Some(c))) } else { stem_arm(e, p).map(|a| (a, None)) };
+            a.filter(|(a, _)| arms_ok(&ix.seq[start..start + l], *a as usize))
+        };
+        let mite = |(l, tsd): (usize, usize), (arm, cigar): (u32, Option<String>)|
+            Mite { start, end: start + l - 1, arm, tsd_len: tsd as u32, cigar };
+        lens.clear(); kept.clear();
+        if cands.len() > COMPLEXITY_FIRST {
+            lens.extend(cands.iter().map(|c| c.0));
+            complexity_pass(&ix.seq[start..], &lens, ix.a2c, ix.alpha, |i| kept.push(i));
+            for &i in &kept { if let Some(a) = arm_of(cands[i].0) { out.push(mite(cands[i], a)); } }
+        } else {
+            arms.clear();
+            cands.retain(|c| match arm_of(c.0) { Some(a) => { arms.push(a); true } None => false });
+            lens.extend(cands.iter().map(|c| c.0));
+            complexity_pass(&ix.seq[start..], &lens, ix.a2c, ix.alpha, |i| kept.push(i));
+            for &i in &kept { out.push(mite(cands[i], std::mem::take(&mut arms[i]))); }
         }
     }
     out
 }
 
-// Driver: run detect_range over the contig, serial or rayon over fixed end-chunks.
-// In-order `collect` keeps the flattened Mites end-ascending, so distributing them into
-// per-spacer bins reproduces the serial start-ascending order -> byte-identical either way.
-#[allow(clippy::too_many_arguments)]
-fn join_detect(gcode: &[u32], offsets: &[u32], starts_by_code: &[u32],
-               seq: &[u8], enc: &[u8], p: &Param, spacer_vecs: &mut [Vec<Mite>],
-               a2c: &[u8; 256], alpha: usize) {
+// Search one sequence. Output is ordered by end, then start, whatever the thread count.
+fn detect(name: &str, seq: &[u8], p: &Param, a2c: &[u8; 256], alpha: usize, keep: impl Fn(&Mite) -> bool + Sync) -> Vec<Mite> {
     let n = seq.len();
-    let min_off2 = (p.min_space + 2 * p.seed - 1) as usize;
-    let min_space = p.min_space as usize;
-    let twoseed_m1 = (2 * p.seed - 1) as usize;
-    let total = n.saturating_sub(min_off2);
-    const CHUNK: usize = 16384; // ends per task; fine enough to spread dense regions
-    let mites: Vec<Mite> = if p.threads <= 1 || total <= CHUNK {
-        detect_range(min_off2, n, gcode, offsets, starts_by_code, seq, enc, p, a2c, alpha)
-    } else {
-        let nchunks = total.div_ceil(CHUNK);
-        let parts: Vec<Vec<Mite>> = (0..nchunks).into_par_iter().map(|ci| {
-            let lo = min_off2 + ci * CHUNK;
-            let hi = (lo + CHUNK).min(n);
-            detect_range(lo, hi, gcode, offsets, starts_by_code, seq, enc, p, a2c, alpha)
-        }).collect();
-        parts.into_iter().flatten().collect()
+    if n < (2 * p.seed + p.max_space + 2 * p.max_tsd) as usize { return Vec::new(); }
+    let ix = Index::new(seq, p, a2c, alpha);
+    let run = |lo: usize, hi: usize| {
+        let t = std::time::Instant::now();
+        let mut m = detect_range(lo, hi, &ix, p);
+        m.retain(&keep);
+        let secs = t.elapsed().as_secs_f64();
+        if p.block_log && secs >= 0.5 { BLOCK_LOG.lock().unwrap().push((secs, name.to_string(), lo, hi, m.len())); }
+        m
     };
-    for m in mites {
-        let i_sp = m.end - m.start - twoseed_m1;
-        spacer_vecs[i_sp - min_space].push(m);
-    }
+    let block = p.block.max(1);
+    let mut mites: Vec<Mite> = if p.threads <= 1 || n <= block { run(0, n) } else {
+        // Without max_len rayon runs several neighboring blocks as one unit that can't be stolen from.
+        (0..n.div_ceil(block)).into_par_iter().with_max_len(1)
+            .flat_map_iter(|b| run(b * block, ((b + 1) * block).min(n))).collect()
+    };
+    mites.sort_unstable_by_key(|m| (m.end, m.start));
+    mites
 }
 
-// Slow tasks seen by --block_log: (seconds, seqid, first end, last end + 1, candidates), 0-based.
+// Slow tasks seen by --block_log: (seconds, seqid, first start, last start + 1, candidates), 0-based.
 pub type BlockTime = (f64, String, usize, usize, usize);
 static BLOCK_LOG: std::sync::Mutex<Vec<BlockTime>> = std::sync::Mutex::new(Vec::new());
 pub fn take_block_log() -> Vec<BlockTime> {
@@ -371,8 +397,8 @@ pub fn take_block_log() -> Vec<BlockTime> {
 }
 
 // Process one input fasta end-to-end and write its candidate.fasta to out_path.
-// In --batch mode this is the unit fed to the outer rayon pool; join_detect's inner
-// chunk-parallelism nests in the same pool, so idle workers steal a dense file's chunks
+// In --batch mode this is the unit fed to the outer rayon pool; detect's inner
+// block-parallelism nests in the same pool, so idle workers steal a dense file's chunks
 // (global work-stealing: bulk = inter-file, tail = intra-file).
 pub fn run_file(in_path: &str, out_path: &str, p: &Param) {
     // read fasta (uppercased); chrom name = first whitespace token of the header
@@ -407,98 +433,24 @@ pub fn run_file(in_path: &str, out_path: &str, p: &Param) {
             && len3 >= p.min_spacer_len && len3 <= p.max_spacer_len
     };
 
-    // Streamed writeout: each end-range task serializes its PASSING candidates into a local
-    // buffer and flushes once under the writer lock, AS detection produces them. A chunk's full
-    // candidate set is never resident (peak ~ the per-seq index, not O(#candidates)). Output is
-    // UNORDERED -- TIR-Learner re-sorts (json_structure.sort_records); only the candidate
-    // multiset is contractual. Default format: one "#<seqid>" header line per sequence (seqid
-    // written ONCE, never per record), then "start end arm tsd_len" lines (1-based start/end).
-    // Legacy fasta: per-candidate header + subsequence, same as before but unordered.
-    let f = File::create(out_path).expect("create out");
-    let w = std::sync::Mutex::new(BufWriter::new(f));
-
+    // Compact format: one "#<seqid>" header line per sequence, then "start end arm tsd_len" lines (1-based).
+    // Legacy fasta: per-candidate header + subsequence. Only one sequence's candidates are held at a time.
+    let mut w = BufWriter::new(File::create(out_path).expect("create out"));
     for (ci, seq) in seqs.iter().enumerate() {
-        let n = seq.len();
-        let seed = p.seed as usize;
-        if !p.legacy_fasta {
-            writeln!(w.lock().unwrap(), "#{}", chroms[ci]).unwrap();
-        }
-        if n < (2 * p.seed + p.max_space + 2 * p.max_tsd) as usize { continue; }
-
-        // ---- per-sequence index (unchanged from the prior two-pass version) ----
-        // fcode[p] = forward 2-bit code of window [p, p+seed); INVALID if it has a non-ACGT.
-        let mut fcode: Vec<u32> = vec![INVALID; n - seed + 1];
-        for p_ in 0..=n - seed {
-            let mut val = 0u32; let mut ok = true;
-            for k in 0..seed { match code(seq[p_ + k]) { Some(c) => val |= c << (2 * k), None => { ok = false; break; } } }
-            if ok { fcode[p_] = val; }
-        }
-        // enc[pos] = per-base 2-bit code (ACGT->0..3) or 4 for non-ACGT; used by get_stem.
-        let enc: Vec<u8> = seq.iter().map(|&b| code(b).map(|c| c as u8).unwrap_or(4)).collect();
-        // gcode[end] = RC code of window [end-seed+1, end]. INVALID for end < seed-1 or any non-ACGT.
-        let mut gcode: Vec<u32> = vec![INVALID; n];
-        for end in (seed - 1)..n {
-            let mut val = 0u32; let mut ok = true;
-            for k in 0..seed { match code(seq[end - k]) { Some(c) => val |= (c ^ 0b11) << (2 * k), None => { ok = false; break; } } }
-            if ok { gcode[end] = val; }
-        }
-        // CSR index: fcode value -> ascending list of start positions (seed=10 => 2^20 codes).
-        let ncode = 1usize << (2 * seed);
-        let mut offsets = vec![0u32; ncode + 1];
-        for &c in &fcode { if c != INVALID { offsets[c as usize + 1] += 1; } }
-        for i in 0..ncode { offsets[i + 1] += offsets[i]; }
-        let mut starts_by_code = vec![0u32; offsets[ncode] as usize];
-        let mut cursor = offsets.clone();
-        for (start, &c) in fcode.iter().enumerate() {
-            if c != INVALID { let cc = c as usize; starts_by_code[cursor[cc] as usize] = start as u32; cursor[cc] += 1; }
-        }
-
-        // serialize one end-range's passers into a buffer, then flush once under the lock.
-        let emit = |mites: Vec<Mite>| {
-            let mut buf: Vec<u8> = Vec::new();
-            for m in &mites {
-                if !passes(m) { continue; }
-                if p.legacy_fasta {
-                    // Reslice TSD (= detect_tsd's match) and element from seq -> byte-identical bytes.
-                    let tsd = std::str::from_utf8(&seq[m.start - m.tsd_len as usize..m.start]).unwrap();
-                    let elem = std::str::from_utf8(&seq[m.start..=m.end]).unwrap();
-                    match &m.cigar {
-                        Some(c) => writeln!(buf, ">{}:{}:{}:{}:{}\n{}", chroms[ci], m.start + 1, m.end + 1, c, tsd, elem).unwrap(),
-                        None => writeln!(buf, ">{}:{}:{}:{}:{}\n{}", chroms[ci], m.start + 1, m.end + 1, m.arm, tsd, elem).unwrap(),
-                    }
-                } else {
-                    writeln!(buf, "{} {} {} {}", m.start + 1, m.end + 1, m.arm, m.tsd_len).unwrap();
-                }
+        if !p.legacy_fasta { writeln!(w, "#{}", chroms[ci]).unwrap(); }
+        for m in detect(&chroms[ci], seq, p, &a2c, alpha, passes) {
+            if p.legacy_fasta {
+                // Reslice TSD (= detect_tsd's match) and element from seq -> byte-identical bytes.
+                let tsd = std::str::from_utf8(&seq[m.start - m.tsd_len as usize..m.start]).unwrap();
+                let elem = std::str::from_utf8(&seq[m.start..=m.end]).unwrap();
+                let arm = m.cigar.unwrap_or_else(|| m.arm.to_string());
+                writeln!(w, ">{}:{}:{}:{}:{}\n{}", chroms[ci], m.start + 1, m.end + 1, arm, tsd, elem).unwrap();
+            } else {
+                writeln!(w, "{} {} {} {}", m.start + 1, m.end + 1, m.arm, m.tsd_len).unwrap();
             }
-            if !buf.is_empty() { w.lock().unwrap().write_all(&buf).unwrap(); }
-        };
-
-        // Drive detect_range over the contig, serial or rayon over fixed end-chunks (mirrors the
-        // old join_detect split), flushing each range's passers instead of collecting them.
-        let min_off2 = (p.min_space + 2 * p.seed - 1) as usize;
-        let total = n.saturating_sub(min_off2);
-        let chunk = if p.block == 0 { 16384 } else { p.block };
-        let run = |lo: usize, hi: usize| {
-            let t = std::time::Instant::now();
-            let mites = detect_range(lo, hi, &gcode, &offsets, &starts_by_code, seq, &enc, p, &a2c, alpha);
-            let secs = t.elapsed().as_secs_f64();
-            if p.block_log && secs >= 0.5 {
-                BLOCK_LOG.lock().unwrap().push((secs, chroms[ci].clone(), lo, hi, mites.len()));
-            }
-            emit(mites);
-        };
-        if p.threads <= 1 || total <= chunk {
-            run(min_off2, n);
-        } else {
-            let nchunks = total.div_ceil(chunk);
-            // Without a max_len rayon runs several neighboring tasks as one unit that can't be stolen from.
-            let max_len = if p.block == 0 { usize::MAX } else { 1 };
-            (0..nchunks).into_par_iter().with_max_len(max_len).for_each(|cidx| {
-                let lo = min_off2 + cidx * chunk;
-                run(lo, (lo + chunk).min(n));
-            });
         }
     }
+    w.flush().unwrap();
 }
 
 // Size the global rayon pool to `threads` (call once at startup; subsequent calls are no-ops).
@@ -506,15 +458,14 @@ pub fn set_threads(threads: usize) {
     rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build_global().ok();
 }
 
-// CLI --batch: outer par_iter over files + join_detect's inner chunk par_iter share one pool
+// CLI --batch: outer par_iter over files + detect's inner block par_iter share one pool
 // -> single global work-stealing pool (bulk = inter-file, tail = intra-file). Writes
 // One flat file per input: <outdir>/<basename>.grf.txt (or <basename>.candidate.fasta for
 // --legacy-fasta). No per-chunk directory, so batch output costs N inodes, not 2N — meaningful
 // on HPC shared filesystems with file-count quotas. Returns elapsed seconds.
 pub fn run_batch(paths: &[String], outdir: &str, p: &Param) -> f64 {
     let t0 = std::time::Instant::now();
-    let max_len = if p.block == 0 { usize::MAX } else { 1 }; // as in run_file
-    paths.par_iter().with_max_len(max_len).for_each(|ip| {
+    paths.par_iter().with_max_len(1).for_each(|ip| {
         let base = std::path::Path::new(ip).file_stem()
             .map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "out".into());
         let out_path = if p.legacy_fasta {
@@ -547,34 +498,12 @@ fn process_fragment(seqid: &str, seq: &[u8], offset: usize, owned_len: usize, p:
       for bb in 0..256 { if present[bb] { a2c[bb] = alpha as u8; alpha += 1; } } }
     let alpha = alpha.max(1);
 
-    let n = seq.len();
     let seed = p.seed as usize;
     let nspace = (p.max_space - p.min_space + 1) as usize;
     let mut spacer_vecs: Vec<Vec<Mite>> = (0..nspace).map(|_| Vec::new()).collect();
-    if n >= (2 * p.seed + p.max_space + 2 * p.max_tsd) as usize {
-        let mut fcode: Vec<u32> = vec![INVALID; n - seed + 1];
-        for p_ in 0..=n - seed {
-            let mut val = 0u32; let mut ok = true;
-            for k in 0..seed { match code(seq[p_ + k]) { Some(c) => val |= c << (2 * k), None => { ok = false; break; } } }
-            if ok { fcode[p_] = val; }
-        }
-        let enc: Vec<u8> = seq.iter().map(|&b| code(b).map(|c| c as u8).unwrap_or(4)).collect();
-        let mut gcode: Vec<u32> = vec![INVALID; n];
-        for end in (seed - 1)..n {
-            let mut val = 0u32; let mut ok = true;
-            for k in 0..seed { match code(seq[end - k]) { Some(c) => val |= (c ^ 0b11) << (2 * k), None => { ok = false; break; } } }
-            if ok { gcode[end] = val; }
-        }
-        let ncode = 1usize << (2 * seed);
-        let mut offsets = vec![0u32; ncode + 1];
-        for &c in &fcode { if c != INVALID { offsets[c as usize + 1] += 1; } }
-        for i in 0..ncode { offsets[i + 1] += offsets[i]; }
-        let mut starts_by_code = vec![0u32; offsets[ncode] as usize];
-        let mut cursor = offsets.clone();
-        for (start, &c) in fcode.iter().enumerate() {
-            if c != INVALID { let cc = c as usize; starts_by_code[cursor[cc] as usize] = start as u32; cursor[cc] += 1; }
-        }
-        join_detect(&gcode, &offsets, &starts_by_code, seq, &enc, p, &mut spacer_vecs, &a2c, alpha);
+    for m in detect(seqid, seq, p, &a2c, alpha, |_| true) {
+        let spacer = m.end - m.start + 1 - 2 * seed;
+        spacer_vecs[spacer - p.min_space as usize].push(m);
     }
 
     let mut out: Vec<Record> = Vec::new();
@@ -613,7 +542,7 @@ mod python {
         let p = Param { seed: 10, seed_mismatch: 1, min_stem: 10, max_stem: i32::MAX, percent: 20,
                         min_space: 10, max_space: max_tir_len, min_tsd: 2, max_tsd: 10,
                         max_mismatch: i32::MAX, min_spacer_len: 10, max_spacer_len: max_tir_len,
-                        emit_cigar: false, threads, legacy_fasta: false, block: 0, block_log: false };
+                        emit_cigar: false, threads, legacy_fasta: false, block: 256, block_log: false };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         let recs = py.allow_threads(|| {
