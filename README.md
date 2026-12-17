@@ -54,6 +54,19 @@ Measured on a ~2 Gbp genome (411 × ~5 Mbp chunks):
 - Worst straggler chunk, with intra-chunk work-stealing (`-t 20`): **95 s → 14 s**, so a single
   dense chunk no longer floors the wall on many-core machines.
 
+### Repeat-dense sequence (v0.4.0 vs v0.3.0)
+
+v0.4.0 computes sequence complexity once per start position instead of once per candidate
+(see `docs/CHANGES_FROM_C.md`, entry 11). Measured with 48 threads on one 48-core node; the
+candidates are identical.
+
+| Input | v0.3.0 | v0.4.0 | speedup |
+|---|---:|---:|---:|
+| Six repeat-dense chunk files, *Mixophyes fleayi* (GCA_038048845.1) | 1,597 s | 17.3 s | 92× |
+| GRF stage of TIR-Learner v4, whole *M. fleayi* genome (2.97 Gbp) | 8,728 s | 592 s | 14.7× |
+
+Genomes without long repeat-dense regions gain much less.
+
 See `docs/CHANGES_FROM_C.md` for the full list of algorithmic changes vs stock GRF.
 
 ## Install
@@ -92,17 +105,21 @@ grf_rs --batch list_of_fasta_paths.txt -o outdir -t 16 -c 1 -p 20 \
 
 ### Output modes
 
-- **default** (`*.grf.txt`) — a compact, **streamed** line format: one `#<seqid>` header line per
+- **default** (`*.grf.txt`) — a compact line format: one `#<seqid>` header line per
   sequence (the seqid is written once, not per record), then one `start end arm tsd_len` record
   per candidate (1-based inclusive start/end; `arm` = integer TIR arm length; `tsd_len` = TSD
-  size). Candidates are written as detection produces them, so a chunk's full candidate set is
-  never resident — peak RAM tracks the index, not candidate count. **Records are unordered**; the
-  consumer (TIR-Learner) re-sorts. As of **v0.3.0** this replaces the previous columnar JSON.
+  size). As of **v0.4.0**, records within a sequence are sorted by end, then start, so the output
+  is the same for any thread count. One sequence's candidates are held in memory at a time.
 - **`--legacy-fasta`** (`*.candidate.fasta`) — the per-candidate fasta GRF emits: header
   `>seqid:start:stop:<tir_len|cigar>:tsd` followed by the full element subsequence. Drop-in GRF
-  compatibility (also unordered as of v0.3.0).
+  compatibility (same order as the default format).
 - **`--rle-cigar`** — with `--legacy-fasta`, emit the stock GRF run-length `m`/`M` cigar string
   (byte-identical content to upstream `grf-main`) in place of the integer arm length.
+
+### Scheduling options
+
+- **`--block N`** (default 256) — start positions per unit of work. Any idle thread can take any block.
+- **`--block_log FILE`** — list the blocks that took 0.5 s or longer, slowest first.
 
 ## License
 

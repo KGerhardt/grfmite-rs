@@ -111,6 +111,36 @@ Each entry: **Description** (what GRF does) · **Rationale** (why change it) ·
 - **Result.** ~98% per-file efficiency on a 2 Gbp genome; dense stragglers absorbed (95 s → 14 s
   at 20 threads on the worst chunk); byte-identical at any thread count.
 
+## Added in v0.4.0
+
+### 11. `seqComplexity` — once per candidate → once per start
+- **Description.** The complexity of every candidate is computed from scratch. (3)-(5) made each
+  computation cheap but still ran one per candidate.
+- **Rationale.** In tandem repeats one start pairs with many ends. In a 74 kbp contig, 5.8 million
+  candidates reached this filter from 55,558 starts, and 99.9% were rejected.
+- **Alteration.** The LZ76 factor count of a prefix does not depend on the bases after it, so one
+  left-to-right pass from a start gives the count at every end. The automaton is built during the
+  pass, and the pass stops once every remaining candidate is sure to meet the threshold. The search
+  therefore iterates over starts and indexes ends, the reverse of (2).
+- **Result.** Same decision for every candidate; 22× less CPU time on that contig.
+
+### 12. Filter order — depends on the number of candidates per start
+- **Description.** Arms are measured and filtered before complexity.
+- **Rationale.** Where one complexity pass rejects nearly every candidate of a start, measuring
+  their arms first is wasted work.
+- **Alteration.** With more than 4 candidates on a start, complexity runs first. A candidate must
+  meet all the conditions, so the order does not affect the result.
+- **Result.** Same candidates.
+
+### 13. Scheduling — small blocks, each stealable
+- **Description.** Through v0.3.0, work was split into 16,384-position ranges that rayon could group
+  into larger units, and a sequence shorter than one range ran on a single thread.
+- **Rationale.** Sequences in a file are searched in order, so files with many short repeat-dense
+  contigs left most threads idle.
+- **Alteration.** Blocks of 256 starts (`--block`), never grouped. Records are sorted by end, then
+  start, before writing.
+- **Result.** On six repeat-dense chunk files with 48 threads, core use rose from 13% to 89%.
+
 ## Correctness parity (deliberately matched, not changed)
 
 - **`getStem` substr clamp.** `compress(left.substr(0, pos[i]))` in C++ relies on `substr`

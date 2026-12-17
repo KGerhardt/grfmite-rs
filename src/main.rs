@@ -11,7 +11,7 @@ fn main() {
     let mut k = 1;
     while k < args.len() {
         let a = args[k].clone();
-        let mut val = |k: &mut usize| { *k += 1; args[*k].clone() };
+        let val = |k: &mut usize| { *k += 1; args[*k].clone() };
         match a.as_str() {
             "-i" => input = val(&mut k),
             "-o" => outdir = val(&mut k),
