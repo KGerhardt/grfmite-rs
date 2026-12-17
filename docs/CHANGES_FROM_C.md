@@ -141,6 +141,8 @@ Each entry: **Description** (what GRF does) · **Rationale** (why change it) ·
   start, before writing.
 - **Result.** On six repeat-dense chunk files with 48 threads, core use rose from 13% to 89%.
 
+## Added in v0.4.1
+
 ### 14. Simple repeats — skipped before the search
 - **Description.** Arms with 8 equal bases in a row, or 4 copies of a 2-mer, were rejected only after the
   arms had been measured.
