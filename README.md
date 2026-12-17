@@ -67,6 +67,15 @@ candidates are identical.
 
 Genomes without long repeat-dense regions gain much less.
 
+### v0.4.2 vs v0.4.1
+
+16 threads on a WSL2 workstation; the candidates are identical (entries 17-19 in `docs/CHANGES_FROM_C.md`).
+
+| Input | v0.4.1 | v0.4.2 | speedup |
+|---|---:|---:|---:|
+| 48 random 5 Mbp chunks | 76 s | 8.4 s | 9× |
+| 36 chunks, mostly rice and Pacific white shrimp | 62 s | 9.6 s | 6× |
+
 See `docs/CHANGES_FROM_C.md` for the full list of algorithmic changes vs stock GRF.
 
 ## Install

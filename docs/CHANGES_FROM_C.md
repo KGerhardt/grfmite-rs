@@ -166,12 +166,36 @@ Each entry: **Description** (what GRF does) · **Rationale** (why change it) ·
   pass. `--order arms` or `--order complexity` fixes the order.
 - **Result.** Same candidates.
 
+## Added in v0.4.2
+
+### 17. Seed lookups — a small bitmap of nearby codes first
+- **Description.** Each start looked up 28 seed codes in an index of the whole sequence (about 24 MB for 5 Mbp), so most
+  lookups waited on main memory, and nearly all found no end within `--max_space`.
+- **Alteration.** For every 4,096 starts, a bitmap (128 KB at seed length 10) marks the codes of the ends within reach.
+  Only codes marked there are looked up in the index.
+- **Result.** Same candidates; about 2x faster on ordinary 5 Mbp chunks.
+
+### 18. `seqComplexity` — table of previous occurrences instead of an automaton
+- **Description.** (11) builds a suffix automaton from every start, one base at a time.
+- **Rationale.** The factor count only needs, at each factor, the longest match to an earlier position of the candidate.
+- **Alteration.** For every 4,096 starts, a table gives the last earlier occurrence of the 1 to 8 bases at each position.
+  It gives matches of up to 7 bases directly; longer ones are found by comparing the earlier occurrences of the first 8
+  bases, 32 bases at a time, and are reused by later starts. The lowest passing count for each length is computed once.
+  Regions with letters other than ACGT, and starts that need too many comparisons, use the automaton of (11).
+- **Result.** Same decision for every candidate; with 17, 7-9x faster than v0.4.1 on sets of 5 Mbp chunks.
+
+### 19. Smaller per-sequence tables
+- **Description.** v0.4.1 kept 4 bytes per base each for the start codes, the GC counts and the next simple repeat, and
+  as much again for the end codes while it built the index.
+- **Alteration.** Codes are read from the packed sequence. GC and simple repeats take one bit per base.
+- **Result.** Same candidates. Peak memory for a 5 Mbp chunk on one thread fell from 135 to 60 MB (v0.3.0: 97 MB).
+
 ## Correctness parity (deliberately matched, not changed)
 
 - **`getStem` substr clamp.** `compress(left.substr(0, pos[i]))` in C++ relies on `substr`
   clamping the count to the string length (`pos[i]` can exceed the trimmed arm). grfmite-rs uses
   `.min(left.len())` to reproduce this exactly.
 - **LZ76 ≠ LZ77.** GRF's factorization includes the breaking character in the factor and does not
-  count a trailing partial factor. The suffix automaton replicates *that* definition — it is not
+  count a trailing partial factor. The suffix automaton and the table of (18) replicate *that* definition — it is not
   the LPF/LZ77 a suffix array would give (e.g. `ABAB` → 2, not 3).
 - **Coordinates.** 1-based, inclusive `[start, stop]` in the header, as GRF emits.

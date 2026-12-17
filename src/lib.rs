@@ -1,5 +1,6 @@
 // Direct Rust port of GRF grf-main `-c 1` (MITE) detection, aiming for byte-identical
 // candidate.fasta vs stock grf-main. Correctness first (byte-wise); 2-bit/SIMD later.
+use std::sync::Arc;
 use needletail::parse_fastx_file;
 use rayon::prelude::*;
 use std::fs::File;
@@ -82,15 +83,105 @@ struct Sam { len: Vec<i32>, link: Vec<i32>, trans: Vec<u32> }
 
 const MIN_COMPLEXITY: f64 = 0.675;
 
+// need[n]: lowest factor count with which a candidate of length n reaches the minimum complexity (u32::MAX: none does).
+// The count is capped at the threshold, as in stock GRF, so rounding can't change a decision.
+// Every sequence of a run needs the same table, so the last one is kept.
+fn need_table(max_len: usize) -> Arc<Vec<u32>> {
+    static LAST: std::sync::Mutex<Option<Arc<Vec<u32>>>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some(t) = last.as_ref().filter(|t| t.len() == max_len + 1) { return t.clone(); }
+    let t: Vec<u32> = (0..=max_len).map(|n| {
+        let denom = n as f64 / ((n as f64).ln() / 4f64.ln());
+        let t = (MIN_COMPLEXITY * denom).ceil() as u32;
+        let ok = |c: u32| c as f64 / denom >= MIN_COMPLEXITY;
+        if !ok(t) { u32::MAX } else if t > 0 && ok(t - 1) { t - 1 } else { t }
+    }).collect();
+    last.insert(Arc::new(t)).clone()
+}
+
+// Where the 1- to KMAX-base words at each position of a region last occurred before it (offset + 1; 0 = nowhere).
+const KMAX: usize = 8;
+#[derive(Default)]
+struct Prev { key: (u64, usize), base: usize, end: usize, usable: bool, prev: Vec<[u16; KMAX]>, best: Vec<(u16, u16, u16)>, last: Vec<u16> }
+
+impl Prev {
+    fn load(&mut self, ix: &Index, region: usize, max_len: usize) {
+        if self.key == (ix.id, region) { return; }
+        self.key = (ix.id, region);
+        self.base = region * REGION;
+        self.end = (self.base + REGION + max_len).min(ix.seq.len());
+        let w = self.end - self.base;
+        self.usable = w < u16::MAX as usize && ix.seq[self.base..self.end].iter().all(|&b| code(b).is_some());
+        if !self.usable { return; }
+        self.prev.clear(); self.prev.resize(w, [0; KMAX]);
+        self.best.clear(); self.best.resize(w, (0, 0, 0));
+        for k in 1..=KMAX {
+            self.last.clear(); self.last.resize(1 << (2 * k), 0);
+            for x in 0..(w + 1).saturating_sub(k) {
+                let c = (word(&ix.packed.fwd, self.base + x) & ((1u64 << (2 * k)) - 1)) as usize;
+                self.prev[x][k - 1] = self.last[c];
+                self.last[c] = x as u16 + 1;
+            }
+        }
+    }
+
+    // Longest match between the bases at x and those at an earlier position >= s (offsets in the region).
+    #[inline]
+    fn longest(&mut self, ix: &Index, s: usize, x: usize, steps: &mut usize) -> usize {
+        let lo = s as u16; // offset y is allowed when y + 1 > lo
+        let pr = &self.prev[x];
+        if pr[KMAX - 1] <= lo { let mut k = 0; while pr[k] > lo { k += 1; } return k; }
+        // a match of KMAX or more: compare with every earlier occurrence of the first KMAX bases
+        let (l, y, from) = self.best[x];
+        if l > 0 && from <= lo && y > lo { return l as usize; }
+        let (mut best, mut at) = (0, 0);
+        let mut y = pr[KMAX - 1];
+        let room = self.end - self.base - x;
+        while y > lo {
+            *steps += 1;
+            let (a, b) = (self.base + x, self.base + y as usize - 1);
+            let mut l = KMAX;
+            while l < room {
+                let d = word(&ix.packed.fwd, a + l) ^ word(&ix.packed.fwd, b + l);
+                if d != 0 { l += d.trailing_zeros() as usize / 2; break; }
+                l += 32;
+            }
+            let l = l.min(room);
+            if l > best { best = l; at = y; if l == room { break; } }
+            y = self.prev[y as usize - 1][KMAX - 1];
+        }
+        self.best[x] = (best as u16, at, lo);
+        best
+    }
+}
+
+// Same result as complexity_pass without building the automaton: each factor is the longest match to earlier bases of
+// the candidate plus one base. Returns false, with nothing passed, if the region has other letters than ACGT or the
+// matches take too many comparisons (simple repeats).
+fn complexity_fast(ix: &Index, start: usize, lens: &[usize], prev: &mut Prev, max_len: usize, kept: &mut Vec<usize>) -> bool {
+    let Some(&longest) = lens.last() else { return true };
+    prev.load(ix, start / REGION, max_len);
+    if !prev.usable { return false; }
+    let (s, limit, enough) = (start - prev.base, 64 + longest / 2, ix.need[longest]);
+    let (mut c, mut x, mut next, mut steps) = (1u32, 1usize, 0usize, 0usize); // x: start of the next factor
+    while next < lens.len() {
+        // the count rises to c + 1 at base x + match length, so every shorter candidate ends with c
+        let e = if x < longest { x + prev.longest(ix, s, s + x, &mut steps) } else { x };
+        if steps > limit { kept.clear(); return false; }
+        while next < lens.len() && lens[next] <= e { if c >= ix.need[lens[next]] { kept.push(next); } next += 1; }
+        c += 1;
+        x = e + 1;
+        if c >= enough { for k in next..lens.len() { if c >= ix.need[lens[k]] { kept.push(k); } } return true; }
+    }
+    true
+}
+
 // lens: candidate lengths, ascending. Calls pass(index) for each candidate whose complexity reaches the minimum.
-fn complexity_pass(seq: &[u8], lens: &[usize], a2c: &[u8; 256], alpha: usize, mut pass: impl FnMut(usize)) {
+fn complexity_pass(seq: &[u8], lens: &[usize], a2c: &[u8; 256], alpha: usize, need: &[u32], mut pass: impl FnMut(usize)) {
     thread_local! { static SAM: std::cell::RefCell<Sam> = std::cell::RefCell::new(Sam::default()); }
     let Some(&max_len) = lens.last() else { return };
-    let denom = |n: usize| n as f64 / ((n as f64).ln() / 4f64.ln());
-    let thresh = |n: usize| (MIN_COMPLEXITY * denom(n)).ceil() as u32;
-    // the count stops at the threshold, as in the one-candidate version, so rounding can't change a decision
-    let ok = |c: u32, n: usize| c.min(thresh(n)) as f64 / denom(n) >= MIN_COMPLEXITY;
-    let enough = thresh(max_len);
+    let ok = |c: u32, n: usize| c >= need[n];
+    let enough = need[max_len];
     SAM.with(|cell| {
         let Sam { len, link, trans } = &mut *cell.borrow_mut();
         len.clear(); link.clear(); trans.clear();
@@ -323,36 +414,59 @@ impl Packed {
 
 // Everything the search reads for one sequence.
 struct Index<'a> {
+    need: Arc<Vec<u32>>,       // see need_table
+    id: u64,              // tells the sequences apart in Near
     seq: &'a [u8],
-    enc: Vec<u8>,         // per-base 2-bit code (ACGT->0..3) or 4 for non-ACGT
-    fcode: Vec<u32>,      // forward code of window [p, p+seed); INVALID if it has a non-ACGT
+    enc: Vec<u8>,         // per-base 2-bit code (ACGT->0..3) or 4 for non-ACGT; empty unless the arms are compared base by base
     offsets: Vec<u32>,    // CSR index: code -> ascending ends whose window's reverse complement has that code
     ends_by_code: Vec<u32>,
     a2c: &'a [u8; 256],
     alpha: usize,
     packed: Packed,
-    gc: Vec<u32>,         // G+C bases before each position
-    next_lc: Vec<u32>,    // first position >= i that starts a simple repeat (see simple_repeats)
+    gc: Bits,             // G+C bases
+    gc_before: Vec<u32>,  // G+C bases before each 64-base word of gc
+    lc: Bits,             // positions that start a simple repeat (see simple_repeats)
+}
+
+// One bit per base.
+struct Bits(Vec<u64>);
+
+impl Bits {
+    fn new(n: usize, set: impl Fn(usize) -> bool) -> Self {
+        let mut v = vec![0u64; n / 64 + 1];
+        for i in 0..n { v[i / 64] |= (set(i) as u64) << (i % 64); }
+        Bits(v)
+    }
+    // is any bit in [from, to) set?
+    #[inline]
+    fn any(&self, from: usize, to: usize) -> bool {
+        if from >= to { return false; }
+        let (a, b) = (from / 64, (to - 1) / 64);
+        let (first, last) = (!0u64 << (from % 64), !0u64 >> (63 - (to - 1) % 64));
+        if a == b { return self.0[a] & first & last != 0; }
+        self.0[a] & first != 0 || self.0[a + 1..b].iter().any(|&w| w != 0) || self.0[b] & last != 0
+    }
 }
 
 // The repeat filter (8 equal bases, or 4 copies of a 2-mer) asks whether the arm contains 8 bases in which each equals
-// the one two before it. next[i] = first such 8-base window at or after i, so any arm is checked in one lookup.
-fn simple_repeats(seq: &[u8]) -> Vec<u32> {
+// the one two before it. Bit i is set when the 8 bases from i on are such a window.
+fn simple_repeats(seq: &[u8]) -> Bits {
     let n = seq.len();
-    let mut next = vec![u32::MAX - 8; n + 1];
+    let mut v = vec![0u64; n / 64 + 1];
     let mut run = 0; // bases from i on with seq[k] == seq[k + 2]
     for i in (0..n).rev() {
         run = if i + 2 < n && seq[i] == seq[i + 2] { run + 1 } else { 0 };
-        next[i] = if run >= 6 { i as u32 } else { next[i + 1] };
+        if run >= 6 { v[i / 64] |= 1 << (i % 64); }
     }
-    next
+    Bits(v)
 }
 
 impl Index<'_> {
-    fn has_repeat(&self, from: usize, to: usize) -> bool { self.next_lc[from] as usize + 8 <= to }
+    fn has_repeat(&self, from: usize, to: usize) -> bool { self.lc.any(from, (to + 1).saturating_sub(8)) }
+    fn gc_to(&self, i: usize) -> u32 { self.gc_before[i / 64] + (self.gc.0[i / 64] & ((1u64 << (i % 64)) - 1)).count_ones() }
     // GC and simple-repeat filters on the two arms of seq[start..end]
     fn arms_ok(&self, start: usize, end: usize, arm: usize) -> bool {
-        let bad_gc = |a: usize, b: usize| { let g = ((self.gc[b] - self.gc[a]) as f32 / arm as f32) as f64; g < 0.2 || g > 0.8 };
+        let bad_gc = |a: usize, b: usize| { let g = ((self.gc_to(b) - self.gc_to(a)) as f32 / arm as f32) as f64; g < 0.2 || g > 0.8 };
         !(bad_gc(start, start + arm) || bad_gc(end - arm, end)
             || self.has_repeat(start, start + arm) || self.has_repeat(end - arm, end))
     }
@@ -362,30 +476,70 @@ impl<'a> Index<'a> {
     fn new(seq: &'a [u8], p: &Param, a2c: &'a [u8; 256], alpha: usize) -> Self {
         let (n, seed) = (seq.len(), p.seed as usize);
         let enc: Vec<u8> = seq.iter().map(|&b| code(b).map(|c| c as u8).unwrap_or(4)).collect();
-        let window = |at: &dyn Fn(usize) -> u8, flip: u32| {
-            let mut val = 0u32;
-            for k in 0..seed { let c = at(k) as u32; if c > 3 { return INVALID; } val |= (c ^ flip) << (2 * k); }
-            val
-        };
-        // Every arm has at least min_stem bases, so a simple repeat in the first min_stem rules out every candidate there.
-        let next_lc = simple_repeats(seq);
-        let m = p.min_stem.max(0) as usize;
-        let dead = |from: usize| from + m <= n && next_lc[from] as usize + 8 <= from + m;
-        let fcode: Vec<u32> = (0..=n - seed).map(|s| if dead(s) { INVALID } else { window(&|k| enc[s + k], 0) }).collect();
-        let gcode: Vec<u32> = (0..n).map(|e| if e + 1 < seed || (e + 1 >= m && dead(e + 1 - m)) { INVALID } else { window(&|k| enc[e - k], 0b11) }).collect();
-        let ncode = 1usize << (2 * seed);
-        let mut offsets = vec![0u32; ncode + 1];
-        for &c in &gcode { if c != INVALID { offsets[c as usize + 1] += 1; } }
-        for i in 0..ncode { offsets[i + 1] += offsets[i]; }
-        let mut ends_by_code = vec![0u32; offsets[ncode] as usize];
-        let mut cursor = offsets.clone();
-        for (end, &c) in gcode.iter().enumerate() {
-            if c != INVALID { let cc = c as usize; ends_by_code[cursor[cc] as usize] = end as u32; cursor[cc] += 1; }
-        }
         let packed = Packed::new(&enc);
-        let mut gc = vec![0u32; n + 1];
-        for i in 0..n { gc[i + 1] = gc[i] + (seq[i] == b'G' || seq[i] == b'C') as u32; }
-        Index { gc, next_lc, packed, seq, enc, fcode, offsets, ends_by_code, a2c, alpha }
+        let lc = simple_repeats(seq);
+        let gc = Bits::new(n, |i| seq[i] == b'G' || seq[i] == b'C');
+        let mut gc_before = vec![0u32; gc.0.len()];
+        for w in 1..gc.0.len() { gc_before[w] = gc_before[w - 1] + gc.0[w - 1].count_ones(); }
+        let keep_enc = p.emit_cigar || p.max_mismatch < i32::MAX;
+        let mut ix = Index { need: need_table((p.max_space + 2 * p.seed) as usize), id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), gc, gc_before, lc, packed, seq, enc: if keep_enc { enc } else { Vec::new() },
+            offsets: Vec::new(), ends_by_code: Vec::new(), a2c, alpha };
+        // Two passes over the ends: count each code, then place them. offsets[c + 1] serves as the write position of
+        // code c, so it finishes as the start of code c + 1.
+        let m = p.min_stem.max(0) as usize;
+        let ncode = 1usize << (2 * seed);
+        let mut offsets = vec![0u32; ncode + 2];
+        for e in 0..n { let c = ix.end_code(e, seed, m); if c != INVALID { offsets[c as usize + 2] += 1; } }
+        for i in 1..offsets.len() { offsets[i] += offsets[i - 1]; }
+        let mut ends = vec![0u32; offsets[ncode + 1] as usize];
+        for e in 0..n {
+            let c = ix.end_code(e, seed, m);
+            if c != INVALID { let o = &mut offsets[c as usize + 1]; ends[*o as usize] = e as u32; *o += 1; }
+        }
+        (ix.offsets, ix.ends_by_code) = (offsets, ends);
+        ix
+    }
+
+    // Every arm has at least m = min_stem bases, so a simple repeat in the first m rules out every candidate there.
+    #[inline]
+    fn dead(&self, from: usize, m: usize) -> bool { from + m <= self.seq.len() && self.has_repeat(from, from + m) }
+
+    // code of the window that starts at s; INVALID if it has a non-ACGT or can't begin an arm
+    #[inline]
+    fn start_code(&self, s: usize, seed: usize, m: usize) -> u32 {
+        let mask = (1u64 << (2 * seed)) - 1;
+        if self.packed.has_n && word(&self.packed.fwd_n, s) & mask != 0 || self.dead(s, m) { return INVALID; }
+        (word(&self.packed.fwd, s) & mask) as u32
+    }
+
+    // code of the reverse complement of the window that ends at e
+    #[inline]
+    fn end_code(&self, e: usize, seed: usize, m: usize) -> u32 {
+        if e + 1 < seed || (e + 1 >= m && self.dead(e + 1 - m, m)) { return INVALID; }
+        let (mask, at) = ((1u64 << (2 * seed)) - 1, self.seq.len() - 1 - e);
+        if self.packed.has_n && word(&self.packed.rc_n, at) & mask != 0 { return INVALID; }
+        (word(&self.packed.rc, at) & mask) as u32
+    }
+}
+
+// Which end codes occur near a stretch of REGION starts, one bit per code. Small enough to stay in cache, so most seed
+// lookups end here instead of in the full index.
+const REGION: usize = 4096;
+struct Near { prev: Prev, key: (u64, usize), bits: Vec<u64>, set: Vec<u32> }
+thread_local! { static NEAR: std::cell::RefCell<Near> = const { std::cell::RefCell::new(Near { prev: Prev { key: (0, 0), base: 0, end: 0, usable: false, prev: Vec::new(), best: Vec::new(), last: Vec::new() }, key: (0, 0), bits: Vec::new(), set: Vec::new() }) }; }
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Near {
+    fn load(&mut self, ix: &Index, region: usize, min_off: usize, max_off: usize, seed: usize, m: usize) {
+        if self.key == (ix.id, region) { return; }
+        self.key = (ix.id, region);
+        for &c in &self.set { self.bits[c as usize / 64] = 0; }
+        self.set.clear();
+        self.bits.resize((1usize << (2 * seed)).div_ceil(64), 0);
+        for e in region * REGION + min_off..((region + 1) * REGION + max_off).min(ix.seq.len()) {
+            let c = ix.end_code(e, seed, m);
+            if c != INVALID { self.bits[c as usize / 64] |= 1 << (c % 64); self.set.push(c); }
+        }
     }
 }
 
@@ -393,7 +547,9 @@ impl<'a> Index<'a> {
 // the start's forward code equals the end's RC code except for <= 1 of the inner fields (field 0 must match), so
 // each start looks up 1 + 3*(seed-1) codes and keeps the ends within the spacer range.
 // Searches the starts in [lo, hi). Ranges only read the index, so they run independently (rayon).
-fn detect_range(lo: usize, hi: usize, ix: &Index, p: &Param) -> Vec<Mite> {
+fn detect_range(lo: usize, hi: usize, ix: &Index, p: &Param) -> Vec<Mite> { NEAR.with_borrow_mut(|near| search(lo, hi, ix, p, near)) }
+
+fn search(lo: usize, hi: usize, ix: &Index, p: &Param, near: &mut Near) -> Vec<Mite> {
     let seed = p.seed as usize;
     let min_off2 = (p.min_space + 2 * p.seed - 1) as usize; // end - start at min spacer
     let max_off2 = (p.max_space + 2 * p.seed - 1) as usize; // end - start at max spacer
@@ -403,16 +559,19 @@ fn detect_range(lo: usize, hi: usize, ix: &Index, p: &Param) -> Vec<Mite> {
     let mut arms: Vec<(u32, Option<String>)> = Vec::new();
     let mut lens: Vec<usize> = Vec::new();
     let mut kept: Vec<usize> = Vec::new();
-    for start in lo..hi.min(ix.fcode.len()) {
-        let f = ix.fcode[start];
+    let m = p.min_stem.max(0) as usize;
+    for start in lo..hi.min(ix.seq.len() + 1 - seed) {
+        let f = ix.start_code(start, seed, m);
         if f == INVALID { continue; }
+        near.load(ix, start / REGION, min_off2, max_off2 + 1, seed, m);
+        let seen = |c: u32| near.bits[c as usize / 64] >> (c % 64) & 1 == 1;
         codes.clear();
-        codes.push(f);
+        if seen(f) { codes.push(f); }
         for k in 1..seed {
             let sh = 2 * k;
             let cur = (f >> sh) & 3;
             let base = f & !(3u32 << sh);
-            for v in 0..4u32 { if v != cur { codes.push(base | (v << sh)); } }
+            for v in 0..4u32 { let c = base | (v << sh); if v != cur && seen(c) { codes.push(c); } }
         }
         cands.clear();
         for &c in &codes {
@@ -428,9 +587,9 @@ fn detect_range(lo: usize, hi: usize, ix: &Index, p: &Param) -> Vec<Mite> {
         if cands.is_empty() { continue; }
         cands.sort_unstable();
         let arm_of = |l: usize| {
-            let e = &ix.enc[start..start + l]; // max_indel == 0
-            let a = if p.emit_cigar { stem_cigar(e, p).map(|(a, c)| (a, Some(c))) }
-                else if p.max_mismatch < i32::MAX { stem_arm(e, p).map(|a| (a, None)) }
+            let e = || &ix.enc[start..start + l]; // max_indel == 0
+            let a = if p.emit_cigar { stem_cigar(e(), p).map(|(a, c)| (a, Some(c))) }
+                else if p.max_mismatch < i32::MAX { stem_arm(e(), p).map(|a| (a, None)) }
                 else { ix.packed.arm(ix.seq.len(), start, l, p).map(|a| (a, None)) };
             a.filter(|a| ix.arms_ok(start, start + l, a.0 as usize))
         };
@@ -446,7 +605,9 @@ fn detect_range(lo: usize, hi: usize, ix: &Index, p: &Param) -> Vec<Mite> {
             cands.retain(|c| match arm_of(c.0) { Some(a) => { arms.push(a); true } None => false });
         }
         lens.extend(cands.iter().map(|c| c.0));
-        complexity_pass(&ix.seq[start..], &lens, ix.a2c, ix.alpha, |i| kept.push(i));
+        if !complexity_fast(ix, start, &lens, &mut near.prev, max_off2 + 1, &mut kept) {
+            complexity_pass(&ix.seq[start..], &lens, ix.a2c, ix.alpha, &ix.need, |i| kept.push(i));
+        }
         for &i in &kept {
             if complexity_first { if let Some(a) = arm_of(cands[i].0) { out.push(mite(cands[i], a)); } }
             else { out.push(mite(cands[i], std::mem::take(&mut arms[i]))); }
