@@ -1,6 +1,6 @@
 // CLI front-end for the grf_rs library (GRF -c 1 / MITE detection).
 // All logic lives in lib.rs; this just parses args and dispatches.
-use grf_rs::{run_batch, run_file, set_threads, take_block_log, Param};
+use grf_rs::{Order, run_batch, run_file, set_threads, take_block_log, Param};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -31,6 +31,10 @@ fn main() {
             "--rle-cigar" => p.emit_cigar = true,
             "--legacy-fasta" => p.legacy_fasta = true,
             "--block" => p.block = val(&mut k).parse().expect("--block needs a whole number"),
+            "--order" => p.order = match val(&mut k).as_str() {
+                "auto" => Order::Auto, "arms" => Order::Arms, "complexity" => Order::Complexity,
+                o => panic!("--order must be auto, arms or complexity, not {o}"),
+            },
             "--block_log" => { block_log = Some(val(&mut k)); p.block_log = true; }
             "--batch" => batch = Some(val(&mut k)),
             _ => {}

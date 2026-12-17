@@ -119,6 +119,7 @@ grf_rs --batch list_of_fasta_paths.txt -o outdir -t 16 -c 1 -p 20 \
 ### Scheduling options
 
 - **`--block N`** (default 256) — start positions per unit of work. Any idle thread can take any block.
+- **`--order auto|arms|complexity`** (default auto) — which filter runs first on each start. Same output, different speed.
 - **`--block_log FILE`** — list the blocks that took 0.5 s or longer, slowest first.
 
 ## License

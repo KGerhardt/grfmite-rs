@@ -141,6 +141,29 @@ Each entry: **Description** (what GRF does) · **Rationale** (why change it) ·
   start, before writing.
 - **Result.** On six repeat-dense chunk files with 48 threads, core use rose from 13% to 89%.
 
+### 14. Simple repeats — skipped before the search
+- **Description.** Arms with 8 equal bases in a row, or 4 copies of a 2-mer, were rejected only after the
+  arms had been measured.
+- **Rationale.** Every arm has at least `--min_tr` bases. A simple repeat within the first `--min_tr` bases
+  of a start, or the last of an end, rules out every candidate there.
+- **Alteration.** Those starts and ends are left out of the search. For all others, the repeat and GC filters
+  read precomputed per-position tables.
+- **Result.** Same candidates. 5 Mbp samples of Pacific white shrimp, rich in simple repeats: about 25x less CPU
+  time together with 15 and 16.
+
+### 15. Arm comparison — 32 bases at a time
+- **Description.** The arms were compared base by base up to the middle of the candidate.
+- **Alteration.** Both strands are packed 32 bases to a word and compared a word at a time, stopping once there
+  are too many mismatches for a longer arm to qualify. `--rle-cigar` still goes base by base.
+- **Result.** Same arm lengths.
+
+### 16. Filter order — chosen per start (replaces the fixed rule in 12)
+- **Description.** With more than 4 candidates on a start, complexity always ran before the arms.
+- **Rationale.** That suits starts whose arms mostly pass, but wastes complexity passes where the arms mostly fail.
+- **Alteration.** With more than 4 candidates, the arms of the first 4 are checked; complexity runs next only if all 4
+  pass. `--order arms` or `--order complexity` fixes the order.
+- **Result.** Same candidates.
+
 ## Correctness parity (deliberately matched, not changed)
 
 - **`getStem` substr clamp.** `compress(left.substr(0, pos[i]))` in C++ relies on `substr`

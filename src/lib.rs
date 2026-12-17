@@ -5,6 +5,12 @@ use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
+// Complexity first suits starts whose arms mostly pass; arms first suits starts whose arms mostly fail.
+// Auto checks the arms of the first PROBE candidates and runs complexity next only if they all pass.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Order { Auto, Arms, Complexity }
+const PROBE: usize = 4;
+
 #[derive(Clone)]
 pub struct Param {
     pub seed: i32,
@@ -26,6 +32,7 @@ pub struct Param {
                             // subsequence) for drop-in GRF compat. default false = stream the
                             // compact line format (#seqid header + "start end arm tsd_len" lines)
     pub block: usize,     // --block: start positions per task, each task stealable on its own
+    pub order: Order,     // --order: which check runs first on each start (same output, different speed)
     pub block_log: bool,  // --block_log: record tasks that take >= 0.5 s (see take_block_log)
 }
 impl Default for Param {
@@ -33,7 +40,7 @@ impl Default for Param {
         Param { seed: 10, seed_mismatch: 1, min_stem: 0, max_stem: i32::MAX, percent: 10,
                 min_space: -1, max_space: -1, min_tsd: 2, max_tsd: 10,
                 max_mismatch: i32::MAX, min_spacer_len: 0, max_spacer_len: i32::MAX,
-                emit_cigar: false, threads: 1, legacy_fasta: false, block: 256, block_log: false }
+                emit_cigar: false, threads: 1, legacy_fasta: false, block: 256, order: Order::Auto, block_log: false }
     }
 }
 
@@ -61,30 +68,6 @@ fn compress(s: &[u8]) -> String {
     r.push_str(&num.to_string());
     r.push(prev as char);
     r
-}
-
-fn gc_content(s: &[u8]) -> f32 {
-    let mut r = 0f32;
-    for &i in s { if i == b'G' || i == b'C' { r += 1.0; } }
-    r / s.len() as f32
-}
-
-// homopolymer / dinuc filter == regex (\w)\1{7,} | (\w\w)\2{3,}  (DNA: all word chars)
-fn low_complex_regex(s: &[u8]) -> bool {
-    let n = s.len();
-    let mut run = 1usize; // (\w)\1{7,} : 8+ identical in a row
-    for k in 1..n {
-        if s[k] == s[k - 1] { run += 1; if run >= 8 { return true; } } else { run = 1; }
-    }
-    if n >= 8 { // (\w\w)\2{3,} : 4+ consecutive copies of a 2-mer
-        for p in 0..=n - 8 {
-            if s[p] == s[p + 2] && s[p] == s[p + 4] && s[p] == s[p + 6]
-                && s[p + 1] == s[p + 3] && s[p + 1] == s[p + 5] && s[p + 1] == s[p + 7] {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 const SNONE: u32 = u32::MAX; // suffix-automaton "no transition" sentinel
@@ -253,15 +236,89 @@ fn stem_cigar(e: &[u8], p: &Param) -> Option<(u32, String)> {
     })
 }
 
-// arm == both TR lengths (no-indel => len1 == len2 == arm == old get_stem_len(cigar,_)).
-// GC and simple-repeat filters on the two arms
-fn arms_ok(seq: &[u8], arm: usize) -> bool {
-    let l = &seq[0..arm];
-    let r = &seq[seq.len() - arm..];
-    let gc1 = gc_content(l) as f64;
-    let gc2 = gc_content(r) as f64;
-    if gc1 < 0.2 || gc1 > 0.8 || gc2 < 0.2 || gc2 > 0.8 { return false; }
-    !(low_complex_regex(l) || low_complex_regex(r))
+// Both strands packed 32 bases to a word, so the arms are compared a word at a time instead of a base at a time.
+// rc holds the reverse complement of the whole sequence: base end - i pairs with base start + i when the codes match.
+struct Packed { fwd: Vec<u64>, rc: Vec<u64>, fwd_n: Vec<u64>, rc_n: Vec<u64>, has_n: bool }
+
+const LOW: u64 = 0x5555_5555_5555_5555; // low bit of each 2-bit base
+
+// 32 bases from position at
+#[inline]
+fn word(v: &[u64], at: usize) -> u64 {
+    let (w, b) = (at / 32, 2 * (at % 32));
+    if b == 0 { v[w] } else { v[w] >> b | v[w + 1] << (64 - b) }
+}
+
+impl Packed {
+    fn new(enc: &[u8]) -> Self {
+        let n = enc.len();
+        let pack = |at: &dyn Fn(usize) -> u64| {
+            let mut v = vec![0u64; n / 32 + 3];
+            for i in 0..n { v[i / 32] |= at(i) << (2 * (i % 32)); }
+            v
+        };
+        let base = |c: u8| if c > 3 { 0 } else { c as u64 };
+        let bad = |c: u8| (c > 3) as u64;
+        Packed {
+            fwd: pack(&|i| base(enc[i])), rc: pack(&|i| base(enc[n - 1 - i]) ^ 3 ),
+            fwd_n: pack(&|i| bad(enc[i])), rc_n: pack(&|i| bad(enc[n - 1 - i])),
+            has_n: enc.iter().any(|&c| c > 3),
+        }
+    }
+
+    // Same value as stem_arm(enc[start..start + len]) with no max_mismatch: the longest arm that ends at a mismatch
+    // (or at the last paired base) and has at most p.percent % mismatches.
+    fn arm(&self, n: usize, start: usize, len: usize, p: &Param) -> Option<u32> {
+        let (half, rstart) = (len / 2, n - (start + len));
+        let words = half.div_ceil(32);
+        // low bit set = pair k of word w is a mismatch; pairs past the middle are cleared
+        let mism = |w: usize| {
+            let x = word(&self.fwd, start + 32 * w) ^ word(&self.rc, rstart + 32 * w);
+            let mut m = (x | x >> 1) & LOW;
+            if self.has_n { m |= word(&self.fwd_n, start + 32 * w) | word(&self.rc_n, rstart + 32 * w); }
+            if 32 * (w + 1) > half { m &= (1u64 << (2 * (half - 32 * w))) - 1; }
+            m
+        };
+        let pct = p.percent as i64;
+        // Count mismatches per word; stop once there are too many for any longer arm to qualify.
+        let mut errs = 0i64;
+        let mut w = 0;
+        while w < words {
+            errs += mism(w).count_ones() as i64;
+            w += 1;
+            if errs * 100 > pct * half as i64 { break; }
+        }
+        // last paired base before position `to`, plus 1
+        let last_pair = |to: usize| {
+            let mut i = to;
+            while i > 0 && mism((i - 1) / 32) >> (2 * ((i - 1) % 32)) & 1 == 1 { i -= 1; }
+            i
+        };
+        if errs * 100 <= pct * half as i64 {
+            let l = last_pair(half);
+            if l as i64 >= p.min_stem as i64 && errs * 100 <= pct * l as i64 { return Some(l as u32); }
+        }
+        // From the last word back: the last mismatch with few enough mismatches before it.
+        while w > 0 {
+            w -= 1;
+            let mut m = mism(w);
+            let before = errs - m.count_ones() as i64;
+            if 32 * w as i64 + 31 < p.min_stem as i64 { return None; }
+            if before * 100 > pct * (32 * w as i64 + 31) { errs = before; continue; }
+            while m != 0 {
+                let b = 63 - m.leading_zeros() as usize;
+                m ^= 1u64 << b;
+                errs -= 1;
+                let pos = 32 * w + b / 2;
+                if pos as i64 >= p.min_stem as i64 && errs * 100 <= pct * pos as i64 {
+                    // no paired base from here to the middle: the arm ends at the last paired base instead
+                    let paired_after = (pos + 1..half).any(|i| mism(i / 32) >> (2 * (i % 32)) & 1 == 0);
+                    return Some(if paired_after { pos } else { last_pair(pos) } as u32);
+                }
+            }
+        }
+        None
+    }
 }
 
 // Everything the search reads for one sequence.
@@ -273,6 +330,32 @@ struct Index<'a> {
     ends_by_code: Vec<u32>,
     a2c: &'a [u8; 256],
     alpha: usize,
+    packed: Packed,
+    gc: Vec<u32>,         // G+C bases before each position
+    next_lc: Vec<u32>,    // first position >= i that starts a simple repeat (see simple_repeats)
+}
+
+// The repeat filter (8 equal bases, or 4 copies of a 2-mer) asks whether the arm contains 8 bases in which each equals
+// the one two before it. next[i] = first such 8-base window at or after i, so any arm is checked in one lookup.
+fn simple_repeats(seq: &[u8]) -> Vec<u32> {
+    let n = seq.len();
+    let mut next = vec![u32::MAX - 8; n + 1];
+    let mut run = 0; // bases from i on with seq[k] == seq[k + 2]
+    for i in (0..n).rev() {
+        run = if i + 2 < n && seq[i] == seq[i + 2] { run + 1 } else { 0 };
+        next[i] = if run >= 6 { i as u32 } else { next[i + 1] };
+    }
+    next
+}
+
+impl Index<'_> {
+    fn has_repeat(&self, from: usize, to: usize) -> bool { self.next_lc[from] as usize + 8 <= to }
+    // GC and simple-repeat filters on the two arms of seq[start..end]
+    fn arms_ok(&self, start: usize, end: usize, arm: usize) -> bool {
+        let bad_gc = |a: usize, b: usize| { let g = ((self.gc[b] - self.gc[a]) as f32 / arm as f32) as f64; g < 0.2 || g > 0.8 };
+        !(bad_gc(start, start + arm) || bad_gc(end - arm, end)
+            || self.has_repeat(start, start + arm) || self.has_repeat(end - arm, end))
+    }
 }
 
 impl<'a> Index<'a> {
@@ -284,8 +367,12 @@ impl<'a> Index<'a> {
             for k in 0..seed { let c = at(k) as u32; if c > 3 { return INVALID; } val |= (c ^ flip) << (2 * k); }
             val
         };
-        let fcode: Vec<u32> = (0..=n - seed).map(|s| window(&|k| enc[s + k], 0)).collect();
-        let gcode: Vec<u32> = (0..n).map(|e| if e + 1 < seed { INVALID } else { window(&|k| enc[e - k], 0b11) }).collect();
+        // Every arm has at least min_stem bases, so a simple repeat in the first min_stem rules out every candidate there.
+        let next_lc = simple_repeats(seq);
+        let m = p.min_stem.max(0) as usize;
+        let dead = |from: usize| from + m <= n && next_lc[from] as usize + 8 <= from + m;
+        let fcode: Vec<u32> = (0..=n - seed).map(|s| if dead(s) { INVALID } else { window(&|k| enc[s + k], 0) }).collect();
+        let gcode: Vec<u32> = (0..n).map(|e| if e + 1 < seed || (e + 1 >= m && dead(e + 1 - m)) { INVALID } else { window(&|k| enc[e - k], 0b11) }).collect();
         let ncode = 1usize << (2 * seed);
         let mut offsets = vec![0u32; ncode + 1];
         for &c in &gcode { if c != INVALID { offsets[c as usize + 1] += 1; } }
@@ -295,13 +382,12 @@ impl<'a> Index<'a> {
         for (end, &c) in gcode.iter().enumerate() {
             if c != INVALID { let cc = c as usize; ends_by_code[cursor[cc] as usize] = end as u32; cursor[cc] += 1; }
         }
-        Index { seq, enc, fcode, offsets, ends_by_code, a2c, alpha }
+        let packed = Packed::new(&enc);
+        let mut gc = vec![0u32; n + 1];
+        for i in 0..n { gc[i + 1] = gc[i] + (seq[i] == b'G' || seq[i] == b'C') as u32; }
+        Index { gc, next_lc, packed, seq, enc, fcode, offsets, ends_by_code, a2c, alpha }
     }
 }
-
-// With more candidates than this on one start, complexity is checked before the arms: one pass then rejects most of
-// them in a dense repeat. With fewer, the cheaper arm filters go first. The result is the same either way.
-const COMPLEXITY_FIRST: usize = 4;
 
 // Seed match via a code-keyed join instead of scanning all O(n*spacer_range) pairs. A start and an end match when
 // the start's forward code equals the end's RC code except for <= 1 of the inner fields (field 0 must match), so
@@ -341,24 +427,29 @@ fn detect_range(lo: usize, hi: usize, ix: &Index, p: &Param) -> Vec<Mite> {
         }
         if cands.is_empty() { continue; }
         cands.sort_unstable();
-        let arm_of = |l: usize| -> Option<(u32, Option<String>)> {
+        let arm_of = |l: usize| {
             let e = &ix.enc[start..start + l]; // max_indel == 0
-            let a = if p.emit_cigar { stem_cigar(e, p).map(|(a, c)| (a, Some(c))) } else { stem_arm(e, p).map(|a| (a, None)) };
-            a.filter(|(a, _)| arms_ok(&ix.seq[start..start + l], *a as usize))
+            let a = if p.emit_cigar { stem_cigar(e, p).map(|(a, c)| (a, Some(c))) }
+                else if p.max_mismatch < i32::MAX { stem_arm(e, p).map(|a| (a, None)) }
+                else { ix.packed.arm(ix.seq.len(), start, l, p).map(|a| (a, None)) };
+            a.filter(|a| ix.arms_ok(start, start + l, a.0 as usize))
         };
         let mite = |(l, tsd): (usize, usize), (arm, cigar): (u32, Option<String>)|
             Mite { start, end: start + l - 1, arm, tsd_len: tsd as u32, cigar };
-        lens.clear(); kept.clear();
-        if cands.len() > COMPLEXITY_FIRST {
-            lens.extend(cands.iter().map(|c| c.0));
-            complexity_pass(&ix.seq[start..], &lens, ix.a2c, ix.alpha, |i| kept.push(i));
-            for &i in &kept { if let Some(a) = arm_of(cands[i].0) { out.push(mite(cands[i], a)); } }
-        } else {
-            arms.clear();
+        arms.clear(); lens.clear(); kept.clear();
+        let complexity_first = cands.len() > PROBE && match p.order {
+            Order::Arms => false,
+            Order::Complexity => true,
+            Order::Auto => cands[..PROBE].iter().all(|c| arm_of(c.0).is_some()),
+        };
+        if !complexity_first {
             cands.retain(|c| match arm_of(c.0) { Some(a) => { arms.push(a); true } None => false });
-            lens.extend(cands.iter().map(|c| c.0));
-            complexity_pass(&ix.seq[start..], &lens, ix.a2c, ix.alpha, |i| kept.push(i));
-            for &i in &kept { out.push(mite(cands[i], std::mem::take(&mut arms[i]))); }
+        }
+        lens.extend(cands.iter().map(|c| c.0));
+        complexity_pass(&ix.seq[start..], &lens, ix.a2c, ix.alpha, |i| kept.push(i));
+        for &i in &kept {
+            if complexity_first { if let Some(a) = arm_of(cands[i].0) { out.push(mite(cands[i], a)); } }
+            else { out.push(mite(cands[i], std::mem::take(&mut arms[i]))); }
         }
     }
     out
@@ -542,7 +633,7 @@ mod python {
         let p = Param { seed: 10, seed_mismatch: 1, min_stem: 10, max_stem: i32::MAX, percent: 20,
                         min_space: 10, max_space: max_tir_len, min_tsd: 2, max_tsd: 10,
                         max_mismatch: i32::MAX, min_spacer_len: 10, max_spacer_len: max_tir_len,
-                        emit_cigar: false, threads, legacy_fasta: false, block: 256, block_log: false };
+                        emit_cigar: false, threads, legacy_fasta: false, block: 256, order: Order::Auto, block_log: false };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         let recs = py.allow_threads(|| {
