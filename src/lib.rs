@@ -45,6 +45,55 @@ impl Default for Param {
     }
 }
 
+impl Param {
+    /// TIR-Learner v4's parameters (grf_new.py's `grf_rs -c 1 -p 20 --min_space 10 --max_space L
+    /// --max_indel 0 --min_tr 10 --min_spacer_len 10 --max_spacer_len L`, defaults otherwise).
+    /// `threads` > 1 splits a sequence's start positions into blocks run in rayon's pool.
+    pub fn tir_learner(max_tir_len: i32, threads: usize) -> Self {
+        Param { min_stem: 10, percent: 20, min_space: 10, max_space: max_tir_len,
+                min_spacer_len: 10, max_spacer_len: max_tir_len, threads, ..Param::default() }
+    }
+}
+
+/// One candidate, as the compact output reports it: the element without TSDs is the 0-based
+/// inclusive `[start, end]` of the sequence (the compact line prints `start + 1`, `end + 1`); both
+/// arms are `arm` long; the TSDs are the `tsd_len` bases either side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hit { pub start: usize, pub end: usize, pub arm: u32, pub tsd_len: u32 }
+
+/// Candidates of one sequence (uppercase, as `run_file` reads it), with the same length filter and
+/// in the same order (end, then start) as `run_file` writes them. The byte alphabet is this
+/// sequence's own: it only has to be injective on the bytes present (it names the suffix
+/// automaton's edges in the complexity check), so it gives the same calls as `run_file`'s
+/// whole-file alphabet.
+pub fn detect_sequence(name: &str, seq: &[u8], p: &Param) -> Vec<Hit> {
+    let (a2c, alpha) = alphabet([seq]);
+    detect(name, seq, p, &a2c, alpha, |m| passes(m, p))
+        .into_iter()
+        .map(|m| Hit { start: m.start, end: m.end, arm: m.arm, tsd_len: m.tsd_len })
+        .collect()
+}
+
+// Dense byte->code map over the bytes that appear (injective on them, so the complexity check's
+// automaton is the same whichever other bytes exist). Returns (map, alphabet size >= 1).
+fn alphabet<'a>(seqs: impl IntoIterator<Item = &'a [u8]>) -> ([u8; 256], usize) {
+    let mut present = [false; 256];
+    for s in seqs { for &bb in s { present[bb as usize] = true; } }
+    let mut a2c = [0u8; 256];
+    let mut alpha = 0usize;
+    for bb in 0..256 { if present[bb] { a2c[bb] = alpha as u8; alpha += 1; } }
+    (a2c, alpha.max(1))
+}
+
+// inline grf-filter (TR len + spacer len): a candidate is emitted iff this holds.
+fn passes(m: &Mite, p: &Param) -> bool {
+    let (len1, len2) = (m.arm as i32, m.arm as i32); // no-indel: both TR lengths == arm
+    let len3 = (m.end as i32) - (m.start as i32) + 1 - len1 - len2;
+    len1 >= p.min_stem && len1 <= p.max_stem
+        && len2 >= p.min_stem && len2 <= p.max_stem
+        && len3 >= p.min_spacer_len && len3 <= p.max_spacer_len
+}
+
 // arm = clamped TIR arm length (= what TIR-Learner's parse_cig recovers); cigar = the stock
 // RLE m/M string, present only in --rle-cigar mode (None in the default integer mode).
 struct Mite { start: usize, end: usize, arm: u32, tsd_len: u32, cigar: Option<String> }
@@ -667,23 +716,8 @@ pub fn run_file(in_path: &str, out_path: &str, p: &Param) {
 
     // Dense byte->code map over this file's actual alphabet (injective on every byte that
     // appears -> seq_complexity's array transitions are byte-identical to the HashMap version).
-    let mut a2c = [0u8; 256];
-    let mut alpha = 0usize;
-    {
-        let mut present = [false; 256];
-        for s in &seqs { for &bb in s { present[bb as usize] = true; } }
-        for bb in 0..256 { if present[bb] { a2c[bb] = alpha as u8; alpha += 1; } }
-    }
-    let alpha = alpha.max(1);
-
-    // inline grf-filter (TR len + spacer len): a candidate is emitted iff this holds.
-    let passes = |m: &Mite| {
-        let (len1, len2) = (m.arm as i32, m.arm as i32); // no-indel: both TR lengths == arm
-        let len3 = (m.end as i32) - (m.start as i32) + 1 - len1 - len2;
-        len1 >= p.min_stem && len1 <= p.max_stem
-            && len2 >= p.min_stem && len2 <= p.max_stem
-            && len3 >= p.min_spacer_len && len3 <= p.max_spacer_len
-    };
+    let (a2c, alpha) = alphabet(seqs.iter().map(|s| s.as_slice()));
+    let passes = |m: &Mite| passes(m, p);
 
     // Compact format: one "#<seqid>" header line per sequence, then "start end arm tsd_len" lines (1-based).
     // Legacy fasta: per-candidate header + subsequence. Only one sequence's candidates are held at a time.
